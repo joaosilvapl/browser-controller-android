@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Browser Controller</string>
+    <string name="accessibility_service_label">Browser Controller</string>
+    <string name="accessibility_service_description">Lets Browser Controller scroll and tap in other browsers, only when you start an action in the app.</string>
+</resources>
