@@ -1,6 +1,7 @@
 package pl.joaosilva.browsercontroller.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -13,7 +14,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -31,10 +35,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import pl.joaosilva.browsercontroller.accessibility.BrowserAccessibilityService
+import pl.joaosilva.browsercontroller.accessibility.MonitorSettings
+import pl.joaosilva.browsercontroller.accessibility.MuseMonitorState
+import pl.joaosilva.browsercontroller.monitor.MonitorNotifier
 import pl.joaosilva.browsercontroller.web.BrowserController
 import pl.joaosilva.browsercontroller.web.demoScript
 import pl.joaosilva.browsercontroller.web.runScript
@@ -49,12 +59,22 @@ fun BrowserControllerApp() {
         if (log.size > 60) log.removeAt(log.lastIndex)
     }
 
-    var url by remember { mutableStateOf("https://example.com") }
+    var url by remember { mutableStateOf("https://muse.ai") }
     var clickText by remember { mutableStateOf("More information") }
     var clickSelector by remember { mutableStateOf("a") }
     var autoScroll by remember { mutableStateOf(false) }
     var controller by remember { mutableStateOf<BrowserController?>(null) }
     var scriptJob by remember { mutableStateOf<Job?>(null) }
+
+    // --- Muse tab monitor state ---
+    var settings by remember { mutableStateOf(MonitorSettings.load(context)) }
+    var monitorState by remember { mutableStateOf(MuseMonitorState()) }
+    var webMonitor by remember { mutableStateOf(false) }
+
+    fun saveSettings(updated: MonitorSettings) {
+        settings = updated
+        MonitorSettings.save(context, updated)
+    }
 
     LaunchedEffect(autoScroll, controller) {
         if (autoScroll) {
@@ -66,12 +86,140 @@ fun BrowserControllerApp() {
         }
     }
 
+    // Poll the accessibility service state once a second for the monitor card.
+    LaunchedEffect(Unit) {
+        while (true) {
+            monitorState = BrowserAccessibilityService.monitorState
+            delay(1000)
+        }
+    }
+
+    // WebView fallback monitor: poll muse.ai text, detect changes, then quiet = finished.
+    LaunchedEffect(webMonitor, controller) {
+        if (!webMonitor) return@LaunchedEffect
+        val c = controller ?: return@LaunchedEffect
+        c.load("https://muse.ai")
+        addLog("WebView monitor ON: watching muse.ai in-app")
+        var lastText = ""
+        var quietCycles = 0
+        var sawChange = false
+        while (true) {
+            delay(2000)
+            var current = ""
+            c.visibleText { current = it }
+            delay(300)
+            if (current.isEmpty() || current == lastText) {
+                if (sawChange) {
+                    quietCycles++
+                    if (quietCycles >= 2) {
+                        sawChange = false
+                        quietCycles = 0
+                        val excerpt = current.lines().lastOrNull { it.isNotBlank() } ?: ""
+                        addLog("WebView monitor: Muse reply finished — $excerpt")
+                        if (settings.notifyOnFinished) {
+                            MonitorNotifier.notifyReplyFinished(context, excerpt)
+                        }
+                        if (settings.autoScrollOnFinished) c.scrollToBottom()
+                    }
+                }
+            } else {
+                val appeared = current.lines().filter { it.isNotBlank() && it !in lastText }
+                lastText = current
+                sawChange = true
+                quietCycles = 0
+                addLog("WebView monitor: new text — ${appeared.takeLast(2).joinToString(" ")}")
+            }
+        }
+    }
+
     Column(
-        modifier = Modifier.fillMaxSize().padding(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text("Browser Controller")
 
+        // ---------- Muse tab monitor (Chrome) ----------
+        Text("Muse tab monitor — Chrome / muse.ai")
+        Text(
+            "Accessibility service: " +
+                if (BrowserAccessibilityService.isRunning) "ON" else "OFF (enable it below)"
+        )
+        Text("Status: ${monitorState.status}")
+        monitorState.url?.let { Text("Tab URL: $it") }
+        if (monitorState.lastChangeAt > 0) {
+            Text("Last text change: ${formatTime(monitorState.lastChangeAt)}")
+        }
+        if (monitorState.lastFinishedAt > 0) {
+            Text("Last reply finished: ${formatTime(monitorState.lastFinishedAt)}")
+        }
+        if (monitorState.lastNewText.isNotBlank()) {
+            Text("Latest new text: ${monitorState.lastNewText}")
+        }
+        monitorState.events.take(3).forEach { Text("• $it") }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Monitor Chrome muse.ai tab", modifier = Modifier.weight(1f))
+            Switch(
+                checked = settings.monitorEnabled,
+                onCheckedChange = { saveSettings(settings.copy(monitorEnabled = it)) }
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Notify when Muse finishes", modifier = Modifier.weight(1f))
+            Switch(
+                checked = settings.notifyOnFinished,
+                onCheckedChange = { saveSettings(settings.copy(notifyOnFinished = it)) }
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Auto-scroll when Muse finishes", modifier = Modifier.weight(1f))
+            Switch(
+                checked = settings.autoScrollOnFinished,
+                onCheckedChange = { saveSettings(settings.copy(autoScrollOnFinished = it)) }
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Monitor muse.ai in this app (WebView)", modifier = Modifier.weight(1f))
+            Switch(checked = webMonitor, onCheckedChange = { webMonitor = it })
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }) { Text("Accessibility settings") }
+            OutlinedButton(onClick = {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://muse.ai"))
+                        .setPackage("com.android.chrome")
+                )
+            }) { Text("Open muse.ai in Chrome") }
+        }
+        Text(
+            "Note: Android lets the monitor read Chrome only while Chrome is in " +
+                "the foreground. The WebView monitor above keeps working inside this app."
+        )
+
+        HorizontalDivider()
+
+        // ---------- WebView control ----------
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -154,9 +302,6 @@ fun BrowserControllerApp() {
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = {
-                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }) { Text("Accessibility settings") }
-            OutlinedButton(onClick = {
                 val service = BrowserAccessibilityService.instance
                 if (service == null) addLog("Accessibility service is OFF - enable it in Settings")
                 else addLog("External scroll down -> ${service.scrollDown()}")
@@ -164,8 +309,11 @@ fun BrowserControllerApp() {
         }
 
         Text("Log")
-        LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
+        LazyColumn(modifier = Modifier.fillMaxWidth().height(220.dp)) {
             items(log) { line -> Text(line) }
         }
     }
 }
+
+private fun formatTime(millis: Long): String =
+    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(millis))
