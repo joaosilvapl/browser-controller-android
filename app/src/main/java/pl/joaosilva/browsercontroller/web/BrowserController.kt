@@ -89,6 +89,23 @@ class BrowserController(
         "Page info"
     )
 
+
+    /** Returns the page's visible text (document.body.innerText), unquoted. */
+    fun visibleText(onResult: (String) -> Unit) {
+        webView.evaluateJavascript(
+            "(function(){ return document.body ? document.body.innerText : ''; })()"
+        ) { result ->
+            val raw = result?.trim() ?: ""
+            val unquoted = if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                raw.substring(1, raw.length - 1)
+                    .replace("\\n", "\n")
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+            } else raw
+            onResult(unquoted)
+        }
+    }
+
     private fun runJs(script: String, label: String) {
         webView.evaluateJavascript(script) { result ->
             onLog("$label -> ${result?.trim('"') ?: "no result"}")
